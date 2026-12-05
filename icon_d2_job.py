@@ -23,10 +23,9 @@ Format RGN2 (icon_eu.bin.gz): wie RGN1, aber nach "n" folgen n Werte uint16 mit 
 (Minuten ab Laufzeit, Ende des jeweiligen Zeitraums) statt eines festen Schritts; die Werte sind
 Zehntel mm pro Stunde (bei 3-Stunden-Schritten durch 3 geteilt).
 
-Benötigt numpy; für ICON-EU (CCSDS-Packung) die Bibliothek libaec (apt: libaec0).
+Benötigt numpy und scipy; für die CCSDS-Packung die Bibliothek libaec (apt: libaec0).
 """
 import argparse
-import bz2
 import datetime as dt
 import gzip
 import json
@@ -38,38 +37,43 @@ import urllib.error
 import urllib.request
 import ctypes
 import ctypes.util
+import re
+import urllib.parse
 from concurrent.futures import ThreadPoolExecutor
 
 import numpy as np
 
-BASE = "https://opendata.dwd.de/weather/nwp"
+BASE = "https://opendata.dwd.de/weather/nwp/v1/m"
 # Ausschnitt, den die App anzeigt (West, Süd, Ost, Nord in Grad)
 CROP = (-3.9, 43.2, 20.3, 58.0)
 
+# Regelmäßige Zielgitter (so wie bisher die Regular-lat-lon-Dateien des DWD): Süd-West-Ecke, Schritt, Größe
+GRIDS = {
+    "icon-d2": dict(nx=1215, ny=746, lat_s=43.18, lon_w=-3.94, dlat=0.02, dlon=0.02, max_km=3.5),
+    "icon-eu": dict(nx=1377, ny=657, lat_s=29.5, lon_w=-23.5, dlat=0.0625, dlon=0.0625, max_km=10.0),
+}
+WX_PARAMS = ("T_2M", "U_10M", "V_10M", "CLCT")
 MODELS = {
     "d2": dict(
-        path="icon-d2/grib/{hh}/tot_prec/icon-d2_germany_regular-lat-lon_single-level_{run}_{lead:03d}_2d_tot_prec.grib2.bz2",
-        runs_every=3, leads=list(range(0, 49)), block=2, out="icon_d2.bin.gz", meta="latest.json", fmt=1,
+        dwd="icon-d2", par=("TOT_PREC",), runs_every=3, leads=list(range(0, 49)), block=2,
+        out="icon_d2.bin.gz", meta="latest.json", fmt=1,
     ),
+    # Läufe 00 und 12 UTC reichen bis +120 Stunden; stündlich bis +78, danach alle 3 Stunden
     "eu": dict(
-        # Läufe 00 und 12 UTC reichen bis +120 Stunden; stündlich bis +78, danach alle 3 Stunden
-        path="icon-eu/grib/{hh}/tot_prec/icon-eu_europe_regular-lat-lon_single-level_{run}_{lead:03d}_TOT_PREC.grib2.bz2",
-        runs_every=12, leads=list(range(0, 79)) + list(range(81, 121, 3)), block=1,
+        dwd="icon-eu", par=("TOT_PREC",), runs_every=12, leads=list(range(0, 79)) + list(range(81, 121, 3)), block=1,
         out="icon_eu.bin.gz", meta="latest_eu.json", fmt=2,
     ),
+    # Wetterfelder (Momentanwerte): Temperatur, Wind, Wolken. Grob gerastert, damit die Datei klein bleibt.
+    "wx": dict(
+        dwd="icon-d2", par=WX_PARAMS, runs_every=3, leads=list(range(0, 49)), block=8,
+        out="icon_d2_wx.bin.gz", meta="latest_wx.json", fmt=3,
+    ),
+    # ICON-EU: nur der Teil hinter den ersten 36 Stunden (davor gilt ICON-D2); ab +78 h im 3-Stunden-Takt
+    "wxeu": dict(
+        dwd="icon-eu", par=WX_PARAMS, runs_every=12, leads=list(range(36, 79)) + list(range(81, 121, 3)), block=3,
+        out="icon_eu_wx.bin.gz", meta="latest_wx_eu.json", fmt=4,
+    ),
 }
-# Wetterfelder (Momentanwerte): Temperatur, Wind, Wolken. Grob gerastert, damit die Datei klein bleibt.
-WX_PARAMS = ("t_2m", "u_10m", "v_10m", "clct")
-MODELS["wx"] = dict(
-    path="icon-d2/grib/{hh}/{par}/icon-d2_germany_regular-lat-lon_single-level_{run}_{lead:03d}_2d_{par}.grib2.bz2",
-    runs_every=3, leads=list(range(0, 49)), block=8, out="icon_d2_wx.bin.gz", meta="latest_wx.json", fmt=3,
-)
-# ICON-EU: nur der Teil hinter den ersten 36 Stunden (davor gilt ICON-D2); ab +78 h im 3-Stunden-Takt
-MODELS["wxeu"] = dict(
-    path="icon-eu/grib/{hh}/{par}/icon-eu_europe_regular-lat-lon_single-level_{run}_{lead:03d}_{PAR}.grib2.bz2",
-    runs_every=12, leads=list(range(36, 79)) + list(range(81, 121, 3)), block=3,
-    out="icon_eu_wx.bin.gz", meta="latest_wx_eu.json", fmt=4,
-)
 UA = "regenradar-icon-d2-job/1.0 (private project)"
 
 
@@ -133,18 +137,22 @@ def decode_grib(data: bytes) -> dict:
     year, mon, day, hour, minute, sec = struct.unpack(">HBBBBB", s1[12:19])
     run = dt.datetime(year, mon, day, hour, minute, sec, tzinfo=dt.timezone.utc)
 
-    if struct.unpack(">H", s3[12:14])[0] != 0:
-        raise ValueError("Gitter ist nicht regulär (Vorlage 3.0)")
+    tmpl3 = struct.unpack(">H", s3[12:14])[0]
     npts_total = struct.unpack(">I", s3[6:10])[0]
-    ni, nj = struct.unpack(">II", s3[30:38])
-    la1, lo1, _, la2, lo2, di, dj, scan = struct.unpack(">iiBiiIIB", s3[46:72])
-    if ni * nj != npts_total:
-        raise ValueError("Gitterangaben passen nicht zusammen")
-    if scan != 64:
-        raise ValueError(f"unerwartete Abtastrichtung {scan}")
-    lo1 = lo1 / 1e6
-    lo1 = lo1 - 360.0 if lo1 > 180 else lo1
-    grid = dict(nx=ni, ny=nj, lat_s=la1 / 1e6, lon_w=lo1, dlat=dj / 1e6, dlon=di / 1e6)
+    if tmpl3 == 101:  # ICON-Dreiecksgitter: nur Anzahl der Punkte, Koordinaten stehen in CLAT/CLON
+        grid = dict(uuid=s3[19:35].hex())
+    elif tmpl3 == 0:
+        ni, nj = struct.unpack(">II", s3[30:38])
+        la1, lo1, _, la2, lo2, di, dj, scan = struct.unpack(">iiBiiIIB", s3[46:72])
+        if ni * nj != npts_total:
+            raise ValueError("Gitterangaben passen nicht zusammen")
+        if scan != 64:
+            raise ValueError(f"unerwartete Abtastrichtung {scan}")
+        lo1 = lo1 / 1e6
+        lo1 = lo1 - 360.0 if lo1 > 180 else lo1
+        grid = dict(nx=ni, ny=nj, lat_s=la1 / 1e6, lon_w=lo1, dlat=dj / 1e6, dlon=di / 1e6)
+    else:
+        raise ValueError(f"Gittervorlage 3.{tmpl3} wird nicht unterstützt")
 
     n_valid = struct.unpack(">I", s5[5:9])[0]
     tmpl5 = struct.unpack(">H", s5[9:11])[0]
@@ -177,7 +185,9 @@ def decode_grib(data: bytes) -> dict:
 
     field = np.full(npts_total, np.nan, dtype=np.float32)
     field[mask] = vals
-    return dict(run=run, field=field.reshape(nj, ni), **grid)
+    if tmpl3 == 0:
+        field = field.reshape(nj, ni)
+    return dict(run=run, field=field, **grid)
 
 
 # --- Umrechnen -------------------------------------------------------------------------------
@@ -251,16 +261,16 @@ def build_wx(run: dt.datetime, leads: list, data: dict, grid: dict, model: str =
     steps = []
     for i in range(len(leads)):
         planes = []
-        t = _block_mean(data["t_2m"][i], block)[::-1]
+        t = _block_mean(data["T_2M"][i], block)[::-1]
         planes.append(np.where(np.isnan(t), 255, np.clip(np.rint((np.nan_to_num(t) - 273.15 + 40.0) * 2.0), 0, 254)).astype(np.uint8))
-        for par in ("u_10m", "v_10m"):
+        for par in ("U_10M", "V_10M"):
             w = _block_mean(data[par][i], block)[::-1]
             planes.append(np.where(np.isnan(w), 128, np.clip(np.rint(np.nan_to_num(w) * 2.0 + 128.0), 0, 255)).astype(np.uint8))
-        c = _block_mean(data["clct"][i], block)[::-1]
+        c = _block_mean(data["CLCT"][i], block)[::-1]
         planes.append(np.where(np.isnan(c), 255, np.clip(np.rint(np.nan_to_num(c)), 0, 100)).astype(np.uint8))
         steps.append(b"".join(p.tobytes() for p in planes))
     ny2, nx2 = planes[0].shape
-    ny, nx = data["t_2m"][0].shape
+    ny, nx = data["T_2M"][0].shape
     off = (block - 1) / 2.0
     lat_n_c = grid["lat_s"] + (ny - 1) * grid["dlat"] - (ny - ny2 * block) * grid["dlat"] - off * grid["dlat"]
     lon_w_c = grid["lon_w"] + off * grid["dlon"]
@@ -292,87 +302,123 @@ def _get(url: str, tries: int = 4) -> bytes:
     raise RuntimeError(f"{url}: {last}")
 
 
-def _probe(url: str) -> tuple[bool, str]:
-    """(vorhanden?, Grund). 404 heißt: gibt es (noch) nicht. Alles andere (403, 429, 5xx, Zeitüberschreitung)
-    ist ein Problem mit dem Zugriff und wird in der Meldung genannt."""
-    last = "?"
-    for i in range(3):
-        for method in ("HEAD", "GET"):
-            try:
-                headers = {"User-Agent": UA}
-                if method == "GET":
-                    headers["Range"] = "bytes=0-0"  # nur prüfen, nicht laden
-                req = urllib.request.Request(url, method=method, headers=headers)
-                with urllib.request.urlopen(req, timeout=30) as r:
-                    return True, f"HTTP {r.status}"
-            except urllib.error.HTTPError as e:
-                last = f"HTTP {e.code}"
-                if e.code == 404:
-                    return False, last
-                # 405 u. ä.: HEAD nicht erlaubt, dann gleich mit GET versuchen
-            except Exception as e:  # noqa: BLE001
-                last = f"{type(e).__name__}: {e}"
-        time.sleep(3 * (i + 1))
-    return False, last
+def url_for(model: str, par: str, run: dt.datetime, lead: int) -> str:
+    return f"{BASE}/{MODELS[model]['dwd']}/p/{par}/r/{run:%Y-%m-%dT%H:%M}/s/PT{lead:03d}H00M.grib2"
 
 
-def _exists(url: str) -> bool:
-    return _probe(url)[0]
+def _list(url: str) -> list:
+    """Einträge eines Apache-Verzeichnislistings (Namen ohne Pfad)."""
+    html = _get(url, tries=3).decode("utf-8", "replace")
+    return re.findall(r'href="([^"?/][^"?]*)"', html)
 
 
-def url_for(model: str, run: dt.datetime, lead: int, par: str = "t_2m") -> str:
+def list_runs(model: str) -> list:
+    """Läufe im Feed, neueste zuerst."""
     cfg = MODELS[model]
-    return f"{BASE}/" + cfg["path"].format(
-        hh=run.strftime("%H"), run=run.strftime("%Y%m%d%H"), lead=lead, par=par, PAR=par.upper())
+    names = _list(f"{BASE}/{cfg['dwd']}/p/{cfg['par'][0]}/r/")
+    runs = []
+    for n in names:
+        m = re.match(r"(\d{4}-\d\d-\d\dT\d\d:\d\d)", urllib.parse.unquote(n))
+        if m:
+            runs.append(dt.datetime.strptime(m.group(1), "%Y-%m-%dT%H:%M").replace(tzinfo=dt.timezone.utc))
+    return sorted(set(runs), reverse=True)
 
 
-def latest_complete_run(model: str, now: dt.datetime) -> dt.datetime:
-    """Neuester Lauf, dessen letzte Datei schon da ist."""
+def available_leads(model: str, run: dt.datetime) -> set:
+    """Schritte (volle Stunden), die für alle Parameter des Modells schon da sind."""
     cfg = MODELS[model]
-    every = cfg["runs_every"]
-    t = now.replace(minute=0, second=0, microsecond=0)
-    t -= dt.timedelta(hours=t.hour % every)
-    reasons = []
-    for _ in range(6):
-        url = url_for(model, t, cfg["leads"][-1])
-        ok, why = _probe(url)
-        print(f"  Lauf {t:%Y-%m-%d %H}Z: {why} <- {url}", flush=True)
+    out = None
+    for par in cfg["par"]:
+        names = _list(f"{BASE}/{cfg['dwd']}/p/{par}/r/{run:%Y-%m-%dT%H:%M}/s/")
+        have = set()
+        for n in names:
+            m = re.match(r"PT(\d+)H00M\.grib2$", n)
+            if m:
+                have.add(int(m.group(1)))
+        out = have if out is None else out & have
+    return out or set()
+
+
+def choose_run(model: str) -> tuple:
+    """Neuester Lauf, bei dem alle gewünschten Schritte da sind. Gibt (Lauf, Schritte) zurück."""
+    cfg = MODELS[model]
+    want = cfg["leads"]
+    runs = [r for r in list_runs(model) if r.hour % cfg["runs_every"] == 0]
+    print(f"  {len(runs)} Läufe im Feed: {', '.join(f'{r:%d.%H}Z' for r in runs[:8])}", flush=True)
+    tried = []
+    for run in runs[:6]:
+        have = available_leads(model, run)
+        leads = [l for l in want if l in have]
+        # lange Läufe (EU) dürfen kürzer sein, aber ab Schritt 0 bzw. dem ersten gewünschten lückenlos beginnen
+        ok = bool(leads) and (len(leads) == len(want) or model in ("eu", "wxeu")) and leads[0] == want[0] and leads[-1] >= (want[-1] if model in ("d2", "wx") else min(want[-1], 48))
+        print(f"  Lauf {run:%Y-%m-%d %H}Z: {len(leads)} von {len(want)} Schritten{'' if ok else ' (unvollständig)'}", flush=True)
         if ok:
-            return t
-        reasons.append(why)
-        t -= dt.timedelta(hours=every)
-    # Nur 404: der DWD hat (noch) keinen vollständigen Lauf. Sonst: Zugriffsproblem, siehe Zeilen oben.
-    raise RuntimeError(f"kein vollständiger Lauf von {model} gefunden (Antworten: {', '.join(sorted(set(reasons)))})")
+            return run, leads
+        tried.append(f"{run:%d.%H}Z")
+    raise RuntimeError(f"kein vollständiger Lauf von {model} gefunden (geprüft: {', '.join(tried) or 'keine Läufe im Feed'})")
 
 
-def load_run(model: str, run: dt.datetime, local: str | None, par: str = "t_2m") -> tuple:
-    """Lädt alle Vorlaufzeiten, schneidet auf CROP zu. Gibt (Felder, Gitter) zurück."""
-    cfg = MODELS[model]
+_GRID_CACHE: dict = {}
 
-    def fetch(lead: int) -> bytes:
-        if local:
-            name = os.path.basename(url_for(model, run, lead, par))
-            with open(os.path.join(local, name), "rb") as f:
-                return f.read()
-        return _get(url_for(model, run, lead, par))
+
+def regrid_index(dwd: str, clat: np.ndarray, clon: np.ndarray) -> dict:
+    """Ordnet jedem Punkt des zugeschnittenen Zielgitters die nächste ICON-Zelle zu."""
+    from scipy.spatial import cKDTree
+
+    g = GRIDS[dwd]
+    r0, r1, c0, c1 = crop_indices(g)
+    lat = g["lat_s"] + np.arange(r0, r1 + 1) * g["dlat"]
+    lon = g["lon_w"] + np.arange(c0, c1 + 1) * g["dlon"]
+
+    def xyz(la, lo):
+        la, lo = np.radians(la), np.radians(lo)
+        return np.stack([np.cos(la) * np.cos(lo), np.cos(la) * np.sin(lo), np.sin(la)], axis=-1)
+
+    tree = cKDTree(xyz(clat, clon))
+    la2, lo2 = np.meshgrid(lat, lon, indexing="ij")
+    dist, idx = tree.query(xyz(la2, lo2).reshape(-1, 3), k=1, distance_upper_bound=g["max_km"] / 6371.0, workers=-1)
+    miss = ~np.isfinite(dist)
+    idx[miss] = 0
+    grid = dict(nx=c1 - c0 + 1, ny=r1 - r0 + 1, lat_s=float(lat[0]), lon_w=float(lon[0]), dlat=g["dlat"], dlon=g["dlon"])
+    return dict(idx=idx.reshape(la2.shape), miss=miss.reshape(la2.shape), grid=grid)
+
+
+def _fetch(url: str, local: str | None) -> bytes:
+    if local:
+        with open(os.path.join(local, url.split("/p/", 1)[1].replace("/", "_")), "rb") as f:
+            return f.read()
+    return _get(url)
+
+
+def _degrees(a: np.ndarray) -> np.ndarray:
+    return np.degrees(a) if np.nanmax(np.abs(a)) <= 7.0 else a  # Bogenmaß oder Grad
+
+
+def load_run(model: str, run: dt.datetime, leads: list, local: str | None, par: str) -> tuple:
+    """Lädt alle Schritte eines Parameters, rechnet aufs regelmäßige Gitter um und schneidet zu.
+    Gibt (Felder Süd->Nord, Gitter) zurück."""
+    dwd = MODELS[model]["dwd"]
+    if dwd not in _GRID_CACHE:
+        cl = decode_grib(_fetch(url_for(model, "CLAT", run, 0), local))
+        co = decode_grib(_fetch(url_for(model, "CLON", run, 0), local))
+        if cl["uuid"] != co["uuid"]:
+            raise RuntimeError("CLAT und CLON gehören zu verschiedenen Gittern")
+        _GRID_CACHE[dwd] = dict(uuid=cl["uuid"], **regrid_index(dwd, _degrees(cl["field"]), _degrees(co["field"])))
+    rg = _GRID_CACHE[dwd]
 
     def one(lead: int):
-        g = decode_grib(bz2.decompress(fetch(lead)))
+        g = decode_grib(_fetch(url_for(model, par, run, lead), local))
         if g["run"] != run:
-            raise RuntimeError(f"Stunde {lead}: Laufzeit {g['run']} statt {run}")
-        r0, r1, c0, c1 = crop_indices(g)
-        sub = np.ascontiguousarray(g["field"][r0:r1 + 1, c0:c1 + 1])
-        grid = dict(nx=c1 - c0 + 1, ny=r1 - r0 + 1, lat_s=g["lat_s"] + r0 * g["dlat"],
-                    lon_w=g["lon_w"] + c0 * g["dlon"], dlat=g["dlat"], dlon=g["dlon"])
-        return sub, grid
+            raise RuntimeError(f"{par} +{lead} h: Laufzeit {g['run']} statt {run}")
+        if g["uuid"] != rg["uuid"]:
+            raise RuntimeError(f"{par} +{lead} h: anderes Gitter als CLAT/CLON")
+        f = g["field"][rg["idx"]]
+        f[rg["miss"]] = np.nan
+        return f
 
     with ThreadPoolExecutor(max_workers=6) as pool:
-        res = list(pool.map(one, cfg["leads"]))
-    base = res[0][1]
-    for _, g in res:
-        if g != base:
-            raise RuntimeError("Gitter ändert sich zwischen den Zeitschritten")
-    return [f for f, _ in res], base
+        res = list(pool.map(one, leads))
+    return res, rg["grid"]
 
 
 def published_run(url: str | None, meta: str) -> str | None:
@@ -398,8 +444,9 @@ def main() -> int:
 
     if a.run:
         run = dt.datetime.strptime(a.run, "%Y%m%d%H").replace(tzinfo=dt.timezone.utc)
+        leads = list(cfg["leads"])
     else:
-        run = latest_complete_run(a.model, dt.datetime.now(dt.timezone.utc))
+        run, leads = choose_run(a.model)
     run_text = run.strftime("%Y-%m-%dT%H:%M:%SZ")
     if not a.local and published_run(a.published_url, cfg["meta"]) == run_text:
         print(f"{a.model}: Lauf {run_text} ist schon veröffentlicht, nichts zu tun")
@@ -408,12 +455,12 @@ def main() -> int:
     t0 = time.time()
     if a.model in ("wx", "wxeu"):
         data = {}
-        for par in WX_PARAMS:
-            data[par], grid = load_run(a.model, run, a.local, par)
-        raw = build_wx(run, cfg["leads"], data, grid, a.model)
+        for par in cfg["par"]:
+            data[par], grid = load_run(a.model, run, leads, a.local, par)
+        raw = build_wx(run, leads, data, grid, a.model)
     else:
-        fields, grid = load_run(a.model, run, a.local)
-        raw = build(a.model, run, cfg["leads"], fields, grid)
+        fields, grid = load_run(a.model, run, leads, a.local, cfg["par"][0])
+        raw = build(a.model, run, leads, fields, grid)
     os.makedirs(a.out, exist_ok=True)
     gz = gzip.compress(raw, compresslevel=9, mtime=0)
     tmp = os.path.join(a.out, cfg["out"] + ".tmp")
@@ -421,7 +468,7 @@ def main() -> int:
         f.write(gz)
     os.replace(tmp, os.path.join(a.out, cfg["out"]))
     meta = dict(
-        run=run_text, run_epoch=int(run.timestamp()), steps=len(cfg["leads"]) - (0 if a.model in ("wx", "wxeu") else 1),
+        run=run_text, run_epoch=int(run.timestamp()), steps=len(leads) - (0 if a.model in ("wx", "wxeu") else 1),
         bytes=len(gz), created=dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
     )
     with open(os.path.join(a.out, cfg["meta"]), "w") as f:
