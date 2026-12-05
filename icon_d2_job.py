@@ -34,6 +34,7 @@ import os
 import struct
 import sys
 import time
+import urllib.error
 import urllib.request
 import ctypes
 import ctypes.util
@@ -291,13 +292,32 @@ def _get(url: str, tries: int = 4) -> bytes:
     raise RuntimeError(f"{url}: {last}")
 
 
+def _probe(url: str) -> tuple[bool, str]:
+    """(vorhanden?, Grund). 404 heißt: gibt es (noch) nicht. Alles andere (403, 429, 5xx, Zeitüberschreitung)
+    ist ein Problem mit dem Zugriff und wird in der Meldung genannt."""
+    last = "?"
+    for i in range(3):
+        for method in ("HEAD", "GET"):
+            try:
+                headers = {"User-Agent": UA}
+                if method == "GET":
+                    headers["Range"] = "bytes=0-0"  # nur prüfen, nicht laden
+                req = urllib.request.Request(url, method=method, headers=headers)
+                with urllib.request.urlopen(req, timeout=30) as r:
+                    return True, f"HTTP {r.status}"
+            except urllib.error.HTTPError as e:
+                last = f"HTTP {e.code}"
+                if e.code == 404:
+                    return False, last
+                # 405 u. ä.: HEAD nicht erlaubt, dann gleich mit GET versuchen
+            except Exception as e:  # noqa: BLE001
+                last = f"{type(e).__name__}: {e}"
+        time.sleep(3 * (i + 1))
+    return False, last
+
+
 def _exists(url: str) -> bool:
-    try:
-        req = urllib.request.Request(url, method="HEAD", headers={"User-Agent": UA})
-        with urllib.request.urlopen(req, timeout=30):
-            return True
-    except Exception:  # noqa: BLE001
-        return False
+    return _probe(url)[0]
 
 
 def url_for(model: str, run: dt.datetime, lead: int, par: str = "t_2m") -> str:
@@ -312,11 +332,17 @@ def latest_complete_run(model: str, now: dt.datetime) -> dt.datetime:
     every = cfg["runs_every"]
     t = now.replace(minute=0, second=0, microsecond=0)
     t -= dt.timedelta(hours=t.hour % every)
+    reasons = []
     for _ in range(6):
-        if _exists(url_for(model, t, cfg["leads"][-1])):
+        url = url_for(model, t, cfg["leads"][-1])
+        ok, why = _probe(url)
+        print(f"  Lauf {t:%Y-%m-%d %H}Z: {why} <- {url}", flush=True)
+        if ok:
             return t
+        reasons.append(why)
         t -= dt.timedelta(hours=every)
-    raise RuntimeError(f"kein vollständiger Lauf von {model} gefunden")
+    # Nur 404: der DWD hat (noch) keinen vollständigen Lauf. Sonst: Zugriffsproblem, siehe Zeilen oben.
+    raise RuntimeError(f"kein vollständiger Lauf von {model} gefunden (Antworten: {', '.join(sorted(set(reasons)))})")
 
 
 def load_run(model: str, run: dt.datetime, local: str | None, par: str = "t_2m") -> tuple:
