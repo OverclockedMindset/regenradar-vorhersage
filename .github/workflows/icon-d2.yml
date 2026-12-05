@@ -31,11 +31,21 @@ jobs:
         with:
           python-version: "3.12"
 
-      - run: pip install numpy
+      - run: pip install numpy scipy
 
       - name: Programme installieren (lftp, libaec)
         if: github.event.schedule != '0 5 * * 1'
-        run: sudo apt-get install -y --no-install-recommends lftp libaec0 >/dev/null
+        # Paketliste zuerst aktualisieren (sonst Fehler 100, wenn sie auf dem Runner veraltet ist) und bei
+        # kurzen Aussetzern des Paketservers bis zu dreimal versuchen
+        run: |
+          for i in 1 2 3; do
+            if sudo apt-get update -qq && sudo apt-get install -y --no-install-recommends lftp libaec0 >/dev/null; then
+              exit 0
+            fi
+            echo "apt fehlgeschlagen (Versuch $i), neuer Versuch in 20 Sekunden"
+            sleep 20
+          done
+          exit 1
 
       - name: ICON-D2 holen und umrechnen (48 Stunden)
         if: github.event.schedule != '0 5 * * 1'
